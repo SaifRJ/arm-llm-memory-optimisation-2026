@@ -23,14 +23,20 @@ def main():
     # Install valid engine entries
     inst.install_engines(engines_yaml)
 
-    # Return list of successfully installed engines
+    # Return list of successfully installed/available engines
     engines = inst.get_available_engines(engines_yaml)
 
     # Validate model entry format in ballast.yaml
     inst.validate_model_entries(models_yaml)
 
+    # Return list of successfully installed/available models
+    models = inst.get_available_models(models_yaml)
+
     # Install valid model entries
     inst.install_models(models_yaml)
+
+    # Compose and save manifests of every LLM
+    bm.write_model_manifests(models)
 
     # Validate corpus entry format in ballast.yaml
     inst.validate_corpus_entries(corpora_yaml)

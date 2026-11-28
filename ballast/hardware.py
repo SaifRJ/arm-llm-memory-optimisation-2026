@@ -88,7 +88,7 @@ def _decode_midr(midr_hex: str | None) -> dict:
 
 def _caches_kb() -> dict:
 
-    caches = {
+    caches: dict[str, int | None] = {
         "l1d_cache_kb": None, 
         "l1i_cache_kb": None, 
         "l2_cache_kb": None, 
@@ -103,7 +103,7 @@ def _caches_kb() -> dict:
             continue
 
         kb = int(size.rstrip("K")) if size.endswith("K") else int(size.rstrip("M")) * 1024
-
+        
         if level == "1":
             caches["l1d_cache_kb" if kind == "Data" else "l1i_cache_kb"] = kb
 
