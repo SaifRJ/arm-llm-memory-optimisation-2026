@@ -2,12 +2,14 @@ import os
 import sys
 import subprocess
 from ballast.schema import EngineConfig
-from ballast.config import engines_dir, run_id, run_timestamp
+from ballast.config import engines_dir, run_id, run_timestamp, run_folder
 from ballast.config import load_config, init_run, run_id, run_timestamp
 from ballast.schema import Metric, SamplingMode
 from ballast.sampler import ResourceSampler
 import ballast.benchmark as bm
 import ballast.install as inst
+import json
+
 
 def spawn_engine_subprocess(engine: EngineConfig, hardware: dict) -> None:
 
@@ -49,8 +51,8 @@ def run_engine_benchmark(engine_name: str) -> None:
         # Run a small inference to avoid first-call cost from affecting measurements
         bm.warmup_engine(llm) 
 
-        # Retrieve a dict containing model metadata
-        model_info = bm.get_model_info(llm)
+        # Read model metadata from the manifest written by the parent process
+        model_info = json.loads((run_folder / "manifests" / "models.json").read_text())[model.name]
 
         if Metric.KV_CACHE in metrics_yaml.enabled:
 
@@ -139,9 +141,6 @@ def run_engine_benchmark(engine_name: str) -> None:
 
                 # Append performance metric values to performance_{engine_name}.csv file output
                 bm.record_performance(engine, model, runtime_yaml, prompt, repeat_number, prefill_metrics, generation_metrics, ram_cpu, kv_usage, model_load_time, prompt_token_ids, run_id, run_timestamp)
-
-        # Append model info and architecture detail to model_info_{engine_name}.csv file output 
-        bm.record_model_info(engine, model, model_info, kv_alloc, run_id, run_timestamp)
 
         # Delete the llm object at the end of each model's loop to ensure a clean run per model
         del llm

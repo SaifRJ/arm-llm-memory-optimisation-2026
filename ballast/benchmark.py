@@ -3,8 +3,10 @@ from ballast.schema import (EngineConfig, Metric, MetricSet, ModelConfig, Corpus
 from ballast.config import engines_dir, prompts_dir, run_folder, BYTES_PER_ELEM, KV_TYPE_MAP, run_time, hardware_id, cpu_model
 from typing import Callable, Any
 import llama_cpp # type: ignore
+from gguf import GGUFReader, LlamaFileType  # type: ignore
+import hashlib
 from pathlib import Path
-from llama_cpp import Llama, llama_model_size, llama_model_n_params # type: ignore
+from llama_cpp import Llama # type: ignore
 import time
 import subprocess
 import csv, json
@@ -55,6 +57,8 @@ PERFORMANCE_FIELDS = [
     # KV cache
     "type_k",
     "type_v",
+    "k_alloc_mb", 
+    "v_alloc_mb",
     "k_used_mb",
     "v_used_mb",
     "kv_utilisation",
@@ -66,37 +70,6 @@ PERFORMANCE_FIELDS = [
     "avg_mbu_pct",
     "peak_mbu_pct",
 ]
-
-MODEL_INFO_FIELDS = [
-    # Written once per (engine, model), static architecture metadata
-    "run_id",
-    "run_timestamp",
-    "measurement_timestamp",
-    "engine",
-    "hardware_id",
-    "cpu_model",
-    "model",
-    "model_sha256",
-    "vocab_size",
-    "architecture",
-    "context_length_trained",
-    "embedding_length",
-    "model_quantization",
-    "n_layer",
-    "n_head",
-    "n_head_kv",
-    "feed_forward_length",
-    "rope_freq_base",
-    "rope_dimension_count",
-    "key_length",
-    "value_length",
-    "model_size_bytes",
-    "model_n_params",
-    "sliding_window",
-    "k_alloc_mb",
-    "v_alloc_mb"
-]
-
 
 PERPLEXITY_FIELDS = [
     "run_id",
@@ -205,44 +178,59 @@ def warmup_engine(llm: Llama) -> None:
     llm.reset()
 
 
-def get_model_info(llm: Llama) -> dict:
-  
-    meta = llm.metadata
-    arch = meta.get("general.architecture", "unknown")
+def get_model_info(model: ModelConfig) -> dict:
 
-    def m(suffix: str, cast: Callable[[Any], Any] = str, default=None):
-        value = meta.get(f"{arch}.{suffix}")
-        if value is None:
-            return default
-        try:
-            return cast(value)
-        except (ValueError, TypeError):
-            return default
+    assert model.local_path is not None
+    path = model.local_path.resolve()
+    reader = GGUFReader(path)
 
-    n_embd = llm.n_embd()
-    n_head = m("attention.head_count", int)
-    fallback_head_dim = n_embd // n_head if n_head else None
+    def get(key: str, default=None):
+        field = reader.fields.get(key)
+        return field.contents() if field is not None else default
 
-    key_length = m("attention.key_length", int) or fallback_head_dim
-    value_length = m("attention.value_length", int) or key_length
-    sliding_window = m("attention.sliding_window", int)
+    arch = get("general.architecture", "unknown")
+
+    def m(suffix: str, default=None):
+        return get(f"{arch}.{suffix}", default)
+
+    n_embd = m("embedding_length")
+    n_head = m("attention.head_count")
+    key_length = m("attention.key_length") or (n_embd // n_head if n_embd and n_head else None)
+
+    file_type = get("general.file_type")
+    tokens = reader.fields.get("tokenizer.ggml.tokens")
+
+    sha = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            sha.update(chunk)
 
     return {
+        "model_sha256": sha.hexdigest(),
         "architecture": arch,
-        "context_length_trained": m("context_length", int),
+        "model_quantization": LlamaFileType(file_type).name.removeprefix("MOSTLY_") if file_type is not None else None,
+        "vocab_size": len(tokens.data) if tokens is not None else None,
+        "context_length_trained": m("context_length"),
         "embedding_length": n_embd,
-        "n_layer": m("block_count", int),
+        "n_layer": m("block_count"),
         "n_head": n_head,
-        "n_head_kv": m("attention.head_count_kv", int),
-        "feed_forward_length": m("feed_forward_length", int),
-        "rope_freq_base": m("rope.freq_base", float),
-        "rope_dimension_count": m("rope.dimension_count", int),
+        "n_head_kv": m("attention.head_count_kv"),
+        "feed_forward_length": m("feed_forward_length"),
+        "rope_freq_base": m("rope.freq_base"),
+        "rope_dimension_count": m("rope.dimension_count"),
         "key_length": key_length,
-        "value_length": value_length,
-        "sliding_window": sliding_window,
-        "model_size_bytes": llama_model_size(llm._model.model),
-        "model_n_params": llama_model_n_params(llm._model.model)
+        "value_length": m("attention.value_length") or key_length,
+        "sliding_window": m("attention.sliding_window"),
+        "model_size_bytes": sum(int(t.n_bytes) for t in reader.tensors),
+        "model_n_params": sum(int(t.n_elements) for t in reader.tensors),
     }
+
+
+def write_model_manifests(models: list[ModelConfig]) -> None:
+
+    path = run_folder / "manifests" / "models.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({model.name: get_model_info(model) for model in models}, indent=2))
 
 
 def resolve_thread_count(value: int | str) -> int:
@@ -350,7 +338,7 @@ def compute_kv_alloc(model_info: dict, model: ModelConfig) -> dict | None:
         if model_info.get("sliding_window") and not model.swa_full:
             log.warning(
                 f"[{model.name}] uses sliding-window attention (window={model_info['sliding_window']}). "
-                f"kv_alloc_mb and kv_used_mb assume full-context caching on every layer and will overstate usage."
+                f"k/v alloc and used figures assume full-context caching on every layer and will overstate usage."
             )
     
         bpe_k = BYTES_PER_ELEM.get(model.cache_type_k or CacheType.F16, 2.0)
@@ -377,6 +365,8 @@ def read_kv_usage(llm: Llama, kv_alloc: dict | None, model: ModelConfig) -> dict
     util = llm.n_tokens / model.context_size
 
     return {
+        "k_alloc_mb": kv_alloc["k_alloc_mb"],
+        "v_alloc_mb": kv_alloc["v_alloc_mb"],
         "k_used_mb": round(kv_alloc["k_alloc_mb"] * util, 2),
         "v_used_mb": round(kv_alloc["v_alloc_mb"] * util, 2),
         "kv_utilisation": round(util, 4),
@@ -546,6 +536,8 @@ def record_performance(engine: EngineConfig, model: ModelConfig, runtime: Runtim
         # KV cache
         "type_k": model.cache_type_k.value if model.cache_type_k else None,
         "type_v": model.cache_type_v.value if model.cache_type_v else None,
+        "k_alloc_mb": kv_usage.get("k_alloc_mb") if kv_usage else None,
+        "v_alloc_mb": kv_usage.get("v_alloc_mb") if kv_usage else None,
         "k_used_mb": kv_usage.get("k_used_mb") if kv_usage else None,
         "v_used_mb": kv_usage.get("v_used_mb") if kv_usage else None,
         "kv_utilisation": kv_usage.get("kv_utilisation") if kv_usage else None,
@@ -557,35 +549,6 @@ def record_performance(engine: EngineConfig, model: ModelConfig, runtime: Runtim
         "energy_j_per_token": None,
         "avg_mbu_pct": None,
         "peak_mbu_pct": None
-    })
-
-
-def record_model_info(engine: EngineConfig, model: ModelConfig, model_info: dict, kv_alloc: dict | None, run_id: str, run_timestamp: str) -> None:
-
-    csv_path = ensure_csv(MODEL_INFO_FIELDS, f"model_info.csv")
-
-    append_row(csv_path, MODEL_INFO_FIELDS, {
-        "run_id": run_id,
-        "run_timestamp": run_timestamp,
-        "measurement_timestamp": run_time().strftime("%Y-%m-%dT%H:%M:%S"),
-        "engine": engine.name,
-        "model": model.name,
-        "architecture": model_info.get("architecture"),
-        "context_length_trained": model_info.get("context_length_trained"),
-        "embedding_length": model_info.get("embedding_length"),
-        "n_layer": model_info.get("n_layer"),
-        "n_head": model_info.get("n_head"),
-        "n_head_kv": model_info.get("n_head_kv"),
-        "feed_forward_length": model_info.get("feed_forward_length"),
-        "rope_freq_base": model_info.get("rope_freq_base"),
-        "rope_dimension_count": model_info.get("rope_dimension_count"),
-        "key_length": model_info.get("key_length"),
-        "value_length": model_info.get("value_length"),
-        "model_size_bytes": model_info.get("model_size_bytes"),
-        "model_n_params": model_info.get("model_n_params"),
-        "sliding_window": model_info.get("sliding_window"),
-        "k_alloc_mb": kv_alloc.get("k_alloc_mb") if kv_alloc else None,
-        "v_alloc_mb": kv_alloc.get("v_alloc_mb") if kv_alloc else None,
     })
 
 
