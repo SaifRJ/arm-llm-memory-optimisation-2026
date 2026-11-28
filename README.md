@@ -191,11 +191,9 @@ engines:
     cmake_flags: { GGML_NATIVE: "ON", GGML_CPU_REPACK: "OFF", GGML_CPU_KLEIDIAI: "ON" }
 ~~~
 
-Quote `"ON"` and `"OFF"`. Unquoted, YAML reads them as booleans.
-
 Any flag accepted by `llama.cpp`'s CMake configuration can be passed in `cmake_flags`. The full list of options and their defaults can be found in [`ggml/CMakeLists.txt`](https://github.com/ggml-org/llama.cpp/blob/master/ggml/CMakeLists.txt) and the [`llama.cpp` build guide](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md).
 
-> **Note:** Several optimisations are enabled by default. Setting a flag to `"OFF"` is the only way to exclude it from a build. For example, `GGML_CPU_REPACK` (Arm weight repacking) is on by default unless explicitly disabled, so a build with only `GGML_CPU_KLEIDIAI: "OFF"` is not an unoptimised baseline. On macOS, `GGML_METAL` is on by default and offloads computation to the GPU, completely disabling CPU inference.
+> **Note:** Several optimisations are enabled by default. Setting a flag to `"OFF"` is the only way to exclude it from a build. For example, `GGML_CPU_REPACK` (Arm weight repacking) is on by default unless explicitly disabled, so a build with only `GGML_CPU_KLEIDIAI: "OFF"` is not an unoptimised baseline. On macOS, `GGML_METAL` is on by default and offloads computation to the GPU, so results may not reflect actual CPU performance.
 
 ## Results and Outputs
 
